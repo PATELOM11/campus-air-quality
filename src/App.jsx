@@ -12,10 +12,8 @@ import {
 } from "recharts";
 import "./App.css";
 
-// ---------- PROVISIONAL MQ BASELINES ----------
-// Calculated from the initial readings supplied for each node.
-// These are observed reference values, NOT verified clean-air values.
-
+// Provisional observed ADC references.
+// These are not verified clean-air calibration values.
 const BASELINES = {
   general: {
     mq2: 1008,
@@ -28,6 +26,34 @@ const BASELINES = {
     mq7: 628,
   },
 };
+
+const STATUS_LEVEL = {
+  Good: 1,
+  Moderate: 2,
+  Poor: 3,
+};
+
+const STATUS_COLORS = {
+  Good: "#22c55e",
+  Moderate: "#f59e0b",
+  Poor: "#ef4444",
+  Waiting: "#9ca3af",
+};
+
+function getStatusStyle(status) {
+  const color = STATUS_COLORS[status] || STATUS_COLORS.Waiting;
+
+  return {
+    color,
+    border: `1px solid ${color}`,
+    background: `${color}18`,
+    padding: "7px 12px",
+    borderRadius: "8px",
+    display: "inline-block",
+    fontWeight: 700,
+    fontSize: "13px",
+  };
+}
 
 // ---------- INITIAL NODE DATA ----------
 
@@ -44,16 +70,11 @@ const createInitialNode = () => ({
     eco2: null,
     tvoc: null,
   },
-  pms7003: {
-    pm1: null,
-    pm25: null,
-    pm10: null,
-  },
   lastUpdate: null,
   history: [],
 });
 
-// ---------- NUMBER HELPERS ----------
+// ---------- HELPER FUNCTIONS ----------
 
 function getNumber(value) {
   if (value === null || value === undefined || value === "") {
@@ -61,25 +82,8 @@ function getNumber(value) {
   }
 
   const number = Number(value);
-
   return Number.isFinite(number) ? number : null;
 }
-
-function getBaselineChange(adc, baseline) {
-  if (
-    adc === null ||
-    adc === undefined ||
-    baseline === null ||
-    baseline === undefined ||
-    baseline === 0
-  ) {
-    return null;
-  }
-
-  return ((adc - baseline) / baseline) * 100;
-}
-
-// ---------- MQTT PAYLOAD HELPERS ----------
 
 function readSensorValue(data, sensorNames, fieldNames) {
   for (const sensorName of sensorNames) {
@@ -171,32 +175,11 @@ function normalizePayload(payload) {
         "TVOC",
       ]),
     },
-
-    pms7003: {
-      pm1: readSensorValue(data, ["pms7003", "PMS7003"], [
-        "pm1",
-        "pm1_0",
-        "pm1_0_ugm3",
-      ]),
-
-      pm25: readSensorValue(data, ["pms7003", "PMS7003"], [
-        "pm25",
-        "pm2_5",
-        "pm2_5_ugm3",
-      ]),
-
-      pm10: readSensorValue(data, ["pms7003", "PMS7003"], [
-        "pm10",
-        "pm10_ugm3",
-      ]),
-    },
   };
 }
 
-// ---------- FORMATTING ----------
-
 function formatValue(value, decimals = 1) {
-  return value === null
+  return value === null || value === undefined
     ? "--"
     : Number(value).toFixed(decimals);
 }
@@ -211,23 +194,125 @@ function formatTime(date) {
     : "Waiting for data";
 }
 
-// ---------- REUSABLE COMPONENTS ----------
+// ---------- MQ SENSOR CLASSIFICATION ----------
 
-function SensorCard({
-  title,
-  subtitle,
-  className = "",
-  children,
-}) {
+// Good: up to 10% above reference
+// Moderate: above 10% and up to 35%
+// Poor: above 35%
+
+function getMQStatus(adc, baseline) {
+  if (
+    adc === null ||
+    adc === undefined ||
+    baseline === null ||
+    baseline === undefined ||
+    baseline <= 0
+  ) {
+    return {
+      status: "Waiting",
+      change: null,
+    };
+  }
+
+  const change = ((adc - baseline) / baseline) * 100;
+
+  if (change <= 10) {
+    return {
+      status: "Good",
+      change,
+    };
+  }
+
+  if (change <= 35) {
+    return {
+      status: "Moderate",
+      change,
+    };
+  }
+
+  return {
+    status: "Poor",
+    change,
+  };
+}
+
+// ---------- CCS811 CLASSIFICATION ----------
+
+// Indicative project bands, not official exposure limits.
+
+function getEco2Status(value) {
+  if (value === null || value === undefined) return "Waiting";
+  if (value <= 1000) return "Good";
+  if (value <= 2000) return "Moderate";
+  return "Poor";
+}
+
+function getTvocStatus(value) {
+  if (value === null || value === undefined) return "Waiting";
+  if (value <= 220) return "Good";
+  if (value <= 660) return "Moderate";
+  return "Poor";
+}
+
+// ---------- CAFETERIA US AQI CLASSIFICATION ----------
+
+// Project categories requested:
+// Good: 0-70
+// Moderate: 71-130
+// Poor: above 130
+
+function getUsAqiCategory(value) {
+  if (value === null || value === undefined) return "Waiting";
+  if (value <= 70) return "Good";
+  if (value <= 130) return "Moderate";
+  return "Poor";
+}
+
+// ---------- OVERALL AIR QUALITY ----------
+
+// Both modules use the worst available sensor category.
+// Cafeteria also includes the external US AQI category.
+
+function getOverallQuality(node, nodeKey, externalAir, includePMS) {
+  const baseline = BASELINES[nodeKey];
+
+  const statuses = [
+    getMQStatus(node.mq135.adc, baseline.mq135).status,
+    getMQStatus(node.mq2.adc, baseline.mq2).status,
+    getMQStatus(node.mq7.adc, baseline.mq7).status,
+    getEco2Status(node.ccs811.eco2),
+    getTvocStatus(node.ccs811.tvoc),
+  ].filter((status) => status !== "Waiting");
+
+  if (includePMS && externalAir?.usAqi != null) {
+    statuses.push(getUsAqiCategory(externalAir.usAqi));
+  }
+
+  if (statuses.length === 0) {
+    return "Waiting";
+  }
+
+  if (statuses.includes("Poor")) {
+    return "Poor";
+  }
+
+  if (statuses.includes("Moderate")) {
+    return "Moderate";
+  }
+
+  return "Good";
+}
+
+// ---------- UI COMPONENTS ----------
+
+function SensorCard({ title, subtitle, className = "", children }) {
   return (
     <article className={`card ${className}`}>
       <div className="card-heading">
         <span className="card-label">{title}</span>
 
         {subtitle && (
-          <span className="card-subtitle">
-            {subtitle}
-          </span>
+          <span className="card-subtitle">{subtitle}</span>
         )}
       </div>
 
@@ -236,12 +321,7 @@ function SensorCard({
   );
 }
 
-function Metric({
-  label,
-  value,
-  unit,
-  className = "",
-}) {
+function Metric({ label, value, unit, className = "" }) {
   return (
     <div className={`metric ${className}`}>
       <span className="metric-label">{label}</span>
@@ -253,8 +333,6 @@ function Metric({
     </div>
   );
 }
-
-// ---------- MQ SENSOR INFORMATION ----------
 
 const GAS_RESPONSES = {
   mq135: {
@@ -295,13 +373,7 @@ function GasResponseCard({
   baseline,
 }) {
   const response = GAS_RESPONSES[sensorKey];
-
-  const change = getBaselineChange(adc, baseline);
-
-  const changeText =
-    change === null
-      ? "--"
-      : `${change > 0 ? "+" : ""}${change.toFixed(1)}`;
+  const result = getMQStatus(adc, baseline);
 
   return (
     <SensorCard
@@ -312,6 +384,32 @@ function GasResponseCard({
       <div className="gas-reading">
         <strong>{adc === null ? "--" : adc}</strong>
         <span>RAW ADC</span>
+      </div>
+
+      <div style={{ marginTop: "12px" }}>
+        <span style={getStatusStyle(result.status)}>
+          {result.status === "Waiting"
+            ? "WAITING FOR DATA"
+            : result.status.toUpperCase()}
+        </span>
+      </div>
+
+      <div className="metric-grid" style={{ marginTop: "14px" }}>
+        <Metric
+          label="REFERENCE ADC"
+          value={baseline}
+          unit="ADC"
+        />
+
+        <Metric
+          label="CHANGE FROM REFERENCE"
+          value={
+            result.change === null
+              ? "--"
+              : `${result.change > 0 ? "+" : ""}${result.change.toFixed(1)}`
+          }
+          unit="%"
+        />
       </div>
 
       <div className="gas-list-heading">
@@ -327,51 +425,16 @@ function GasResponseCard({
         ))}
       </div>
 
-      <div className="calibration-label">
-        <span className="status-dot status-dot-neutral" />
-        {adc === null
-          ? "WAITING FOR SENSOR DATA"
-          : "PROVISIONAL BASELINE ACTIVE"}
-      </div>
-
-      <div className="metric-grid">
-        <Metric
-          label="REFERENCE ADC"
-          value={baseline}
-          unit="ADC"
-        />
-
-        <Metric
-          label="CHANGE FROM REFERENCE"
-          value={changeText}
-          unit="%"
-        />
-      </div>
-
       <p className="gas-note">
-        Live sensor response compared with the initial
-        observed reference. This is not a calibrated gas
-        concentration or official air-quality classification.
+        This is a provisional comparison against the initial
+        observed ADC reference. It does not measure individual
+        gas concentrations or official air quality.
       </p>
     </SensorCard>
   );
 }
 
-// ---------- US AQI CATEGORY ----------
-
-function getUsAqiCategory(value) {
-  if (value === null || value === undefined) return "--";
-
-  if (value <= 50) return "Good";
-  if (value <= 100) return "Moderate";
-  if (value <= 150) return "Unhealthy for Sensitive Groups";
-  if (value <= 200) return "Unhealthy";
-  if (value <= 300) return "Very Unhealthy";
-
-  return "Hazardous";
-}
-
-// ---------- NODE SECTION ----------
+// ---------- LOCATION SECTION ----------
 
 function NodeSection({
   title,
@@ -385,22 +448,24 @@ function NodeSection({
 }) {
   const hasData = node.lastUpdate !== null;
 
-  const baseline = BASELINES[nodeKey];
-
   const isFresh =
     hasData && now - node.lastUpdate.getTime() < 30000;
 
+  const baseline = BASELINES[nodeKey];
+
+  const overallQuality = getOverallQuality(
+    node,
+    nodeKey,
+    externalAir,
+    includePMS
+  );
+
   return (
     <section className="node-section">
-
       <div className="location-bar">
         <div>
-          <span className="label">
-            MONITORING LOCATION
-          </span>
-
+          <span className="label">MONITORING LOCATION</span>
           <h2>{title}</h2>
-
           <p>{description}</p>
         </div>
 
@@ -414,7 +479,6 @@ function NodeSection({
       </div>
 
       <div className="cards">
-
         <GasResponseCard
           sensorName="Ammonia, benzene & air-contaminant response"
           sensorKey="mq135"
@@ -442,7 +506,6 @@ function NodeSection({
           className="environment-card"
         >
           <div className="metric-grid">
-
             <Metric
               label="TEMPERATURE"
               value={formatValue(node.bme280.temperature)}
@@ -460,7 +523,6 @@ function NodeSection({
               value={formatValue(node.bme280.pressure)}
               unit="hPa"
             />
-
           </div>
         </SensorCard>
 
@@ -470,35 +532,57 @@ function NodeSection({
           className="environment-card"
         >
           <div className="metric-grid">
+            <div>
+              <Metric
+                label="eCO₂"
+                value={formatValue(node.ccs811.eco2, 0)}
+                unit="ppm"
+              />
 
-            <Metric
-              label="eCO₂"
-              value={formatValue(node.ccs811.eco2, 0)}
-              unit="ppm"
-            />
+              <div style={{ marginTop: "8px" }}>
+                <span
+                  style={getStatusStyle(
+                    getEco2Status(node.ccs811.eco2)
+                  )}
+                >
+                  {getEco2Status(node.ccs811.eco2).toUpperCase()}
+                </span>
+              </div>
+            </div>
 
-            <Metric
-              label="TVOC"
-              value={formatValue(node.ccs811.tvoc, 0)}
-              unit="ppb"
-            />
+            <div>
+              <Metric
+                label="TVOC"
+                value={formatValue(node.ccs811.tvoc, 0)}
+                unit="ppb"
+              />
 
+              <div style={{ marginTop: "8px" }}>
+                <span
+                  style={getStatusStyle(
+                    getTvocStatus(node.ccs811.tvoc)
+                  )}
+                >
+                  {getTvocStatus(node.ccs811.tvoc).toUpperCase()}
+                </span>
+              </div>
+            </div>
           </div>
 
           <p className="metric-note">
             eCO₂ is an equivalent estimate from the sensor,
             not a direct measurement of atmospheric CO₂.
+            CCS811 status bands are indicative.
           </p>
         </SensorCard>
 
         {includePMS && (
           <SensorCard
             title="PARTICULATE MATTER"
-            subtitle="Airborne particle concentrations"
+            subtitle="External model-estimated particle concentrations"
             className="environment-card particulate-card"
           >
             <div className="metric-grid">
-
               <Metric
                 label="PM2.5"
                 value={formatValue(externalAir.pm25)}
@@ -510,47 +594,36 @@ function NodeSection({
                 value={formatValue(externalAir.pm10)}
                 unit="µg/m³"
               />
-
             </div>
 
             <p className="metric-note">
-              External air-quality data · Hourly updates
-              {airApiError
-                ? ` API unavailable: ${airApiError}`
-                : ""}
+              PM readings are supplied by the external air-quality
+              API, not a physical PMS7003 sensor.
+              {airApiError ? ` API unavailable: ${airApiError}` : ""}
             </p>
           </SensorCard>
         )}
-
       </div>
 
       <div className="section-grid">
-
         <div className="panel large">
-
           <div className="panel-header">
             <div>
               <h3>Air-contaminant response history</h3>
 
               <p>
-                Raw ADC readings received from the ammonia /
-                air-quality response sensor
+                Raw ADC readings received from the MQ-135 sensor
               </p>
             </div>
           </div>
 
           <div className="chart">
-
             {node.history.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={node.history}>
-
                   <CartesianGrid strokeDasharray="3 3" />
-
                   <XAxis dataKey="time" />
-
                   <YAxis />
-
                   <Tooltip />
 
                   <Line
@@ -561,7 +634,6 @@ function NodeSection({
                     dot={false}
                     connectNulls={false}
                   />
-
                 </LineChart>
               </ResponsiveContainer>
             ) : (
@@ -569,72 +641,70 @@ function NodeSection({
                 Waiting for sensor readings...
               </p>
             )}
-
           </div>
         </div>
 
         <div className="panel">
-
           <h3>Overall air quality assessment</h3>
 
-          <p>
-            Independent assessment for this location
-          </p>
+          <p>Independent assessment for this location</p>
 
-          <div className="assessment-status">
-            {hasData
-              ? "PROVISIONAL BASELINE COMPARISON ACTIVE"
-              : "WAITING FOR SENSOR DATA"}
+          <div style={{ marginTop: "18px", marginBottom: "15px" }}>
+            <span style={getStatusStyle(overallQuality)}>
+              {overallQuality === "Waiting"
+                ? "WAITING FOR SENSOR DATA"
+                : `OVERALL: ${overallQuality.toUpperCase()}`}
+            </span>
           </div>
 
           <p className="notice">
-            Live MQ readings are compared with their
-            initial observed references. This comparison
-            does not represent a verified Good, Moderate
-            or Poor air-quality rating.
+            Overall status is based on the worst available
+            MQ sensor, CCS811 indicator and, for the cafeteria,
+            external US AQI category.
           </p>
 
+          <p className="notice">
+            This is a provisional project indicator, not an
+            official CPCB AQI or a calibrated health assessment.
+          </p>
         </div>
-
       </div>
 
       {includePMS && (
         <section className="panel aqi-panel">
-
           <div className="panel-header">
             <div>
               <h3>Cafeteria Air Quality Index</h3>
-
-              <p>
-                US AQI · external model estimate
-              </p>
+              <p>US AQI · external model estimate</p>
             </div>
           </div>
 
-          <div className="assessment-status">
-            {externalAir.usAqi === null
-              ? "API DATA UNAVAILABLE"
-              : `${Math.round(externalAir.usAqi)} · ${getUsAqiCategory(externalAir.usAqi).toUpperCase()}`}
+          <div style={{ marginTop: "15px", marginBottom: "15px" }}>
+            <span
+              style={getStatusStyle(
+                getUsAqiCategory(externalAir.usAqi)
+              )}
+            >
+              {externalAir.usAqi === null
+                ? "API DATA UNAVAILABLE"
+                : `${Math.round(externalAir.usAqi)} · ${getUsAqiCategory(externalAir.usAqi).toUpperCase()}`}
+            </span>
           </div>
 
           <p className="notice">
             {externalAir.time
               ? `Model timestamp: ${externalAir.time}. `
               : ""}
-            US AQI
-            {airApiError
-              ? ` API error: ${airApiError}`
-              : ""}
+            This is US AQI from the external API, not CPCB AQI.
+            {airApiError ? ` API error: ${airApiError}` : ""}
           </p>
-
         </section>
       )}
-
     </section>
   );
 }
 
-// ---------- MAIN APP ----------
+// ---------- MAIN APPLICATION ----------
 
 function App() {
   const [nodes, setNodes] = useState({
@@ -643,9 +713,7 @@ function App() {
   });
 
   const [brokerConnected, setBrokerConnected] = useState(false);
-
   const [mqttError, setMqttError] = useState("");
-
   const [now, setNow] = useState(Date.now());
 
   const [externalAir, setExternalAir] = useState({
@@ -684,7 +752,6 @@ function App() {
         }
 
         const result = await response.json();
-
         const current = result.current;
 
         if (!current) {
@@ -701,17 +768,11 @@ function App() {
 
           setAirApiError("");
         }
-
       } catch (error) {
-        console.error(
-          "External air-quality API error:",
-          error
-        );
+        console.error("External air-quality API error:", error);
 
         if (active) {
-          setAirApiError(
-            error.message || "Request failed"
-          );
+          setAirApiError(error.message || "Request failed");
         }
       }
     };
@@ -739,10 +800,7 @@ function App() {
     const topic = import.meta.env.VITE_MQTT_TOPIC;
 
     if (!host || !port || !username || !password || !topic) {
-      setMqttError(
-        "MQTT environment configuration is incomplete."
-      );
-
+      setMqttError("MQTT environment configuration is incomplete.");
       return undefined;
     }
 
@@ -766,14 +824,8 @@ function App() {
 
       client.subscribe(topic, (error) => {
         if (error) {
-          console.error(
-            "MQTT subscription error:",
-            error
-          );
-
-          setMqttError(
-            "Could not subscribe to MQTT topic."
-          );
+          console.error("MQTT subscription error:", error);
+          setMqttError("Could not subscribe to MQTT topic.");
         } else {
           console.log("Subscribed to:", topic);
         }
@@ -784,10 +836,7 @@ function App() {
       try {
         const data = JSON.parse(payload.toString());
 
-        const topicParts = receivedTopic
-          .toLowerCase()
-          .split("/");
-
+        const topicParts = receivedTopic.toLowerCase().split("/");
         let nodeName = null;
 
         if (topicParts.includes("general")) {
@@ -806,16 +855,61 @@ function App() {
             "Ignoring message with unknown node:",
             receivedTopic
           );
-
           return;
         }
 
         const readings = normalizePayload(data);
-
         const receivedAt = new Date();
 
         setNodes((previous) => {
           const oldNode = previous[nodeName];
+
+          // Preserve previous readings if a payload omits a field.
+          const mergedReadings = {
+            mq135: {
+              ...oldNode.mq135,
+              ...(readings.mq135.adc !== null
+                ? { adc: readings.mq135.adc }
+                : {}),
+            },
+
+            mq2: {
+              ...oldNode.mq2,
+              ...(readings.mq2.adc !== null
+                ? { adc: readings.mq2.adc }
+                : {}),
+            },
+
+            mq7: {
+              ...oldNode.mq7,
+              ...(readings.mq7.adc !== null
+                ? { adc: readings.mq7.adc }
+                : {}),
+            },
+
+            bme280: {
+              ...oldNode.bme280,
+              ...(readings.bme280.temperature !== null
+                ? { temperature: readings.bme280.temperature }
+                : {}),
+              ...(readings.bme280.humidity !== null
+                ? { humidity: readings.bme280.humidity }
+                : {}),
+              ...(readings.bme280.pressure !== null
+                ? { pressure: readings.bme280.pressure }
+                : {}),
+            },
+
+            ccs811: {
+              ...oldNode.ccs811,
+              ...(readings.ccs811.eco2 !== null
+                ? { eco2: readings.ccs811.eco2 }
+                : {}),
+              ...(readings.ccs811.tvoc !== null
+                ? { tvoc: readings.ccs811.tvoc }
+                : {}),
+            },
+          };
 
           const newHistory = [
             ...oldNode.history,
@@ -827,43 +921,32 @@ function App() {
 
           return {
             ...previous,
-
             [nodeName]: {
               ...oldNode,
-              ...readings,
+              ...mergedReadings,
               lastUpdate: receivedAt,
               history: newHistory,
             },
           };
         });
-
       } catch (error) {
-        console.error(
-          "Invalid MQTT JSON payload:",
-          error
-        );
+        console.error("Invalid MQTT JSON payload:", error);
       }
     });
 
     client.on("error", (error) => {
       console.error("MQTT connection error:", error);
-
       setBrokerConnected(false);
-
-      setMqttError(
-        "MQTT connection error. Retrying..."
-      );
+      setMqttError("MQTT connection error. Retrying...");
     });
 
     client.on("close", () => {
       setBrokerConnected(false);
-
       console.log("MQTT connection closed");
     });
 
     client.on("reconnect", () => {
       setBrokerConnected(false);
-
       console.log("Reconnecting to MQTT broker...");
     });
 
@@ -872,13 +955,11 @@ function App() {
     };
   }, []);
 
-  // ---------- RENDER ----------
+  // ---------- DASHBOARD UI ----------
 
   return (
     <div className="app">
-
       <header className="header">
-
         <div>
           <p className="eyebrow">
             SMART CAMPUS · ENVIRONMENTAL INTELLIGENCE
@@ -892,7 +973,6 @@ function App() {
         </div>
 
         <div className="connection">
-
           <span
             className="online-dot"
             style={{
@@ -913,13 +993,10 @@ function App() {
                 : "Connecting to HiveMQ..."}
             </small>
           </div>
-
         </div>
-
       </header>
 
       <main className="container">
-
         {mqttError && (
           <div className="notice">
             {mqttError}
@@ -946,22 +1023,17 @@ function App() {
         />
 
         <section className="panel system-panel">
-
           <h3>System information</h3>
 
           <div className="system-row">
             <span>MQTT Broker</span>
-
             <strong>
-              {brokerConnected
-                ? "CONNECTED"
-                : "DISCONNECTED"}
+              {brokerConnected ? "CONNECTED" : "DISCONNECTED"}
             </strong>
           </div>
 
           <div className="system-row">
             <span>General Node</span>
-
             <strong>
               {nodes.general.lastUpdate
                 ? "DATA RECEIVED"
@@ -971,7 +1043,6 @@ function App() {
 
           <div className="system-row">
             <span>Cafeteria Node</span>
-
             <strong>
               {nodes.cafeteria.lastUpdate
                 ? "DATA RECEIVED"
@@ -980,19 +1051,20 @@ function App() {
           </div>
 
           <div className="system-row">
-            <span>Data source</span>
-
-            <strong>HiveMQ MQTT</strong>
+            <span>Particulate data</span>
+            <strong>OPEN-METEO API</strong>
           </div>
 
+          <div className="system-row">
+            <span>MQ classification</span>
+            <strong>PROVISIONAL BASELINE COMPARISON</strong>
+          </div>
         </section>
-
       </main>
 
       <footer>
         Campus Air Intelligence Hub · ESP32 · MQTT · Environmental Monitoring
       </footer>
-
     </div>
   );
 }
