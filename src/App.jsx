@@ -1,4 +1,3 @@
-
 import { useEffect, useState } from "react";
 import mqtt from "mqtt";
 import {
@@ -219,12 +218,24 @@ function GasResponseCard({ sensorName, adc, sensorKey }) {
   );
 }
 
+function getUsAqiCategory(value) {
+  if (value === null || value === undefined) return "--";
+  if (value <= 50) return "Good";
+  if (value <= 100) return "Moderate";
+  if (value <= 150) return "Unhealthy for Sensitive Groups";
+  if (value <= 200) return "Unhealthy";
+  if (value <= 300) return "Very Unhealthy";
+  return "Hazardous";
+}
+
 function NodeSection({
   title,
   description,
   node,
   now,
   includePMS = false,
+  externalAir,
+  airApiError,
 }) {
   const hasData = node.lastUpdate !== null;
 
@@ -326,23 +337,22 @@ function NodeSection({
           >
             <div className="metric-grid">
               <Metric
-                label="PM1.0"
-                value={formatValue(node.pms7003.pm1)}
-                unit="µg/m³"
-              />
-
-              <Metric
                 label="PM2.5"
-                value={formatValue(node.pms7003.pm25)}
+                value={formatValue(externalAir.pm25)}
                 unit="µg/m³"
               />
 
               <Metric
                 label="PM10"
-                value={formatValue(node.pms7003.pm10)}
+                value={formatValue(externalAir.pm10)}
                 unit="µg/m³"
               />
             </div>
+
+            <p className="metric-note">
+              readings for air quality
+              {airApiError ? ` API unavailable: ${airApiError}` : ""}
+            </p>
           </SensorCard>
         )}
       </div>
@@ -405,20 +415,23 @@ function NodeSection({
         <section className="panel aqi-panel">
           <div className="panel-header">
             <div>
-              <h3>Cafeteria AQI</h3>
-              <p>Official CPCB AQI measurement</p>
+              <h3>Cafeteria Air Quality Index</h3>
+              <p>US AQI · external model estimate</p>
             </div>
           </div>
 
           <div className="assessment-status">
-            INSUFFICIENT VALIDATED DATA
+            {externalAir.usAqi === null
+              ? "API DATA UNAVAILABLE"
+              : `${Math.round(externalAir.usAqi)} · ${getUsAqiCategory(externalAir.usAqi).toUpperCase()}`}
           </div>
 
           <p className="notice">
-            PMS7003 provides particulate measurements. Additional
-            validated pollutant measurements and the required
-            observation period are needed before calculating
-            official CPCB AQI.
+            {externalAir.time
+              ? `Model timestamp: ${externalAir.time}. `
+              : ""}
+            US AQI
+            {airApiError ? ` API error: ${airApiError}` : ""}
           </p>
         </section>
       )}
@@ -436,6 +449,15 @@ function App() {
   const [mqttError, setMqttError] = useState("");
   const [now, setNow] = useState(Date.now());
 
+  const [externalAir, setExternalAir] = useState({
+    pm25: null,
+    pm10: null,
+    usAqi: null,
+    time: null,
+  });
+
+  const [airApiError, setAirApiError] = useState("");
+
   useEffect(() => {
     const timer = setInterval(() => {
       setNow(Date.now());
@@ -444,6 +466,61 @@ function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // ---------- OPEN-METEO AIR QUALITY API ----------
+  useEffect(() => {
+    const url =
+      "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=23.1884&longitude=72.6282&current=pm10,pm2_5,us_aqi&timezone=Asia%2FKolkata";
+
+    let active = true;
+
+    const fetchExternalAir = async () => {
+      try {
+        const response = await fetch(url);
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+        const current = result.current;
+
+        if (!current) {
+          throw new Error("Current air-quality data missing");
+        }
+
+        if (active) {
+          setExternalAir({
+            pm25: getNumber(current.pm2_5),
+            pm10: getNumber(current.pm10),
+            usAqi: getNumber(current.us_aqi),
+            time: current.time || null,
+          });
+
+          setAirApiError("");
+        }
+      } catch (error) {
+        console.error("External air-quality API error:", error);
+
+        if (active) {
+          setAirApiError(error.message || "Request failed");
+        }
+      }
+    };
+
+    fetchExternalAir();
+
+    const apiTimer = setInterval(
+      fetchExternalAir,
+      60 * 60 * 1000
+    );
+
+    return () => {
+      active = false;
+      clearInterval(apiTimer);
+    };
+  }, []);
+
+  // ---------- MQTT CONNECTION ----------
   useEffect(() => {
     const host = import.meta.env.VITE_MQTT_HOST;
     const port = import.meta.env.VITE_MQTT_WS_PORT;
@@ -619,6 +696,8 @@ function App() {
           node={nodes.cafeteria}
           now={now}
           includePMS
+          externalAir={externalAir}
+          airApiError={airApiError}
         />
 
         <section className="panel system-panel">
