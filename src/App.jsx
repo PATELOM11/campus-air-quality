@@ -597,8 +597,7 @@ function NodeSection({
             </div>
 
             <p className="metric-note">
-              PM readings are supplied by the external air-quality
-              API, not a physical PMS7003 sensor.
+              PM readings 
               {airApiError ? ` API unavailable: ${airApiError}` : ""}
             </p>
           </SensorCard>
